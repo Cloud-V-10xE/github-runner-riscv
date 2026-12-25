@@ -97,7 +97,8 @@ jobs:
         cd src
         sed -i -E 's/DOTNETSDK_VERSION="[^"]*"/DOTNETSDK_VERSION="10.0.102"/' dev.sh
         grep -q 'DOTNETSDK_VERSION="10.0.102"' dev.sh || { echo "❌ dev.sh patch failed"; exit 1; }
-        sed -i 's/("$RUNTIME_ID" != '\''linux-arm'\'')/("$RUNTIME_ID" != '\''linux-arm'\'') \&\& ("$RUNTIME_ID" != '\''linux-riscv64'\'')/' dev.sh
+        sed -i 's/("$RUNTIME_ID" != '\''linux-x64'\'')/("$RUNTIME_ID" != '\''linux-x64'\'') \&\& ("$RUNTIME_ID" != '\''linux-riscv64'\'')/' dev.sh
+        grep -q "!= 'linux-riscv64'" dev.sh || { echo "❌ dev.sh platform check patch failed"; exit 1; }
         sed -i '/aarch64) RUNTIME_ID="linux-arm64";;/a\            riscv64) RUNTIME_ID="linux-riscv64";;' dev.sh
 
     - name: Patch SelfUpdater and SelfUpdaterV2 to disable auto-update for RISC-V
@@ -268,6 +269,8 @@ jobs:
 
           Built directly from upstream `actions/runner` at the tag above, with RISC-V patches applied at build time. The fork is not modified.
 
+          Each new version is first published as a pre-release. The pre-release label is normally removed after the version has completed a real job on a RISC-V board.
+
           ## Installation
           ```bash
           wget https://github.com/${{ github.repository }}/releases/download/${{ steps.set-tag.outputs.tag_name }}/actions-runner-linux-riscv64-${{ steps.check-version.outputs.runner_version }}.tar.gz
@@ -282,5 +285,8 @@ jobs:
           - .NET RISC-V port: https://github.com/filipnavara/dotnet-riscv
         files: _package/actions-runner-linux-riscv64-*.tar.gz
         draft: false
-        prerelease: false
+        # A new version is a pre-release first: build-runner-image.yml in RISC-V-software skips those,
+        # so no board gets it until a person has tested it and removed the label, or until
+        # check_upstream.yaml does that after 7 weeks. A second build sets the label again.
+        prerelease: true
         fail_on_unmatched_files: true

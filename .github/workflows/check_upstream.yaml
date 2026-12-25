@@ -2,7 +2,7 @@ name: Check Upstream and Build RISC-V Runner
 
 on:
   schedule:
-    - cron: '0 2 * * *'   # Daily at 02:00 UTC
+    - cron: '17 2 * * *'   # Daily at 02:17 UTC
   workflow_dispatch:
     inputs:
       force_build:
@@ -27,6 +27,9 @@ env:
 jobs:
   check-upstream:
     runs-on: ubuntu-latest
+    permissions:
+      actions: write    # starts the build
+      contents: write   # the last step may have to release a version
     steps:
       - name: Determine target upstream version
         id: upstream
@@ -56,7 +59,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           EXPECTED_TAG="v${{ steps.upstream.outputs.version }}-riscv64-net8"
-          if gh release view "$EXPECTED_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+          # Only a release with its file counts: a pre-release is public before the upload, and that can fail.
+          # Without an answer from GitHub the run ends here: a needless second build would replace the
+          # file and set the pre-release label again.
+          FILES=$(gh api "repos/${{ github.repository }}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$EXPECTED_TAG\") | .assets[] | select(.state == \"uploaded\") | .name")
+          if [ -n "$FILES" ]; then
             echo "exists=true"  >> "$GITHUB_OUTPUT"
             echo "✅ Release $EXPECTED_TAG already exists"
           else
@@ -112,3 +120,71 @@ jobs:
             echo "| Release exists   | ${{ steps.release-check.outputs.exists }} |"
             echo "| Build triggered  | ${{ steps.decide.outputs.should_build }} |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # A new version reaches the boards only when its pre-release label is removed (see
+      # build_riscv.yaml), and GitHub stops a version 63 days or more after the next one came out.
+      # So this step
+      # - fails when a newer version has been out for more than 7 days: time for the test and a
+      #   weekend. GitHub reports a failed daily run to whoever changed the cron line last.
+      # - releases the waiting version without a test after 49 days, because that is better than
+      #   boards that stop. It leaves 2 weeks for the image and the boards. It never releases a
+      #   version that has no file, that GitHub has withdrawn, that was rolled back (its image is
+      #   on Docker Hub already), or that has BROKEN in its title after a failed test.
+      # It is the last step, so it cannot stop the build that is started above.
+      - name: Fail when the boards get a version that is too old
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAX_DAYS: 7
+          RELEASE_DAYS: 49
+        run: |
+          # The version the boards get: the one behind docker-latest on Docker Hub.
+          HUB=$(curl -fsSLm 60 --retry 5 "https://hub.docker.com/v2/repositories/cloudv10x/github-actions-riscv/tags?page_size=100") || true
+          BOARDS=$(jq -r '
+            (.results[] | select(.name == "docker-latest").digest // empty) as $digest
+            | first(.results[] | select(.digest == $digest).name | select(startswith("docker-ubuntu-")))
+            | ltrimstr("docker-ubuntu-")' <<< "$HUB") || true
+          # The full upstream releases. A version that GitHub has withdrawn is a pre-release there, so it is not in this list.
+          UPSTREAM=$(gh api "repos/$UPSTREAM_REPO/releases?per_page=100" --jq '[.[] | select(.prerelease == false) | {tag_name, published_at}]') || UPSTREAM=""
+          # Days since the first newer one came out; 0 when there is none.
+          DAYS=$([ -n "$BOARDS" ] && jq --arg boards "$BOARDS" '
+            def version: [scan("[0-9]+") | tonumber][:3];
+            [.[] | select((.tag_name | version) > ($boards | version)) | .published_at | fromdate]
+            | if length == 0 then 0 else (now - min) / 86400 | floor end' <<< "$UPSTREAM") || true
+          if [ -z "$BOARDS" ] || [ -z "$DAYS" ]; then
+            echo "::error::No usable answer: docker-latest on Docker Hub is version '$BOARDS', days since the next upstream version '$DAYS'. The next daily run tries again. If the version is still '' then, docker-latest fits no docker-ubuntu tag: run the runner image workflow in RISC-V-software with the option 'Rebuild even if this runner version is already on Docker Hub'."
+            exit 1
+          fi
+          echo "The boards get $BOARDS. Upstream has had a newer version for $DAYS days."
+          if [ "$DAYS" -gt "$MAX_DAYS" ]; then
+            # Our newest release that the boards could get: newer than theirs, with its file, not BROKEN, not withdrawn.
+            # One that was rolled back (its label is set again, its image is on Docker Hub) comes last.
+            NEWEST=$(set -o pipefail; gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+              jq -r --arg boards "$BOARDS" --argjson upstream "$UPSTREAM" --argjson hub "$(jq -c '[.results[].name]' <<< "$HUB")" '
+                def version: [scan("[0-9]+") | tonumber][:3];
+                [.[] | (.tag_name | version) as $version
+                  | select($version > ($boards | version) and any($upstream[]; (.tag_name | version) == $version)
+                      and any(.assets[]; .state == "uploaded") and (.draft or (.name // "" | test("broken"; "i")) | not))
+                  | .rolled_back = (.prerelease and any($hub[]; startswith("docker-ubuntu-") and version == $version))]
+                | max_by([(.rolled_back | not), (.tag_name | version)]) // empty
+                | "\(.tag_name) \(.prerelease) \(.rolled_back)"') || NEWEST=failed
+            read -r TAG WAITS ROLLED_BACK <<< "$NEWEST"
+            PAGE="https://github.com/$GITHUB_REPOSITORY/releases/edit/$TAG"
+            if [ "$NEWEST" = failed ]; then
+              TODO="The list of our releases could not be loaded. The next daily run tries again."
+            elif [ -z "$NEWEST" ]; then
+              TODO="No newer version is ready for the boards. Check the last run of '$BUILD_WORKFLOW_NAME': wait if it is in progress, repair the build if it failed. A release without its file, with BROKEN in its title, or of a version that GitHub has withdrawn does not count."
+            elif [ "$WAITS" = false ]; then
+              TODO="$TAG is released, but docker-latest still contains $BOARDS. To bring it to the boards, run the runner image workflow in RISC-V-software with the option 'Rebuild even if this runner version is already on Docker Hub'. To keep it away from them, write BROKEN at the start of its title and select 'Set as a pre-release' at $PAGE. Then cancel a run of the runner image workflow that is queued or in progress, because it would still bring this version to the boards."
+            elif [ "$ROLLED_BACK" = true ]; then
+              TODO="$TAG was rolled back, so it is not released automatically. It needs a repair, or the next version replaces it. If it has been built again with a repair, test it with one job on a board, clear 'Set as a pre-release' at $PAGE and run the runner image workflow in RISC-V-software with the option 'Rebuild even if this runner version is already on Docker Hub'."
+            elif [ "$DAYS" -le "$RELEASE_DAYS" ]; then
+              TODO="$TAG is built and waits for its release. Test it with one job on a board and prepare the rollback. Then clear 'Set as a pre-release' at $PAGE, run the runner image workflow in RISC-V-software and verify the boards. Otherwise this check releases it without a test around $(jq -rn "now + $((RELEASE_DAYS + 1 - DAYS)) * 86400 | todate[:10]")."
+            elif gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest; then
+              TODO="$TAG has now been released automatically without a test, because GitHub will soon stop $BOARDS. The next daily runs bring it to the boards. Verify the boards then."
+            else
+              TODO="$TAG is due for the automatic release, but GitHub did not accept it. The next daily run tries again. By hand: clear 'Set as a pre-release' at $PAGE."
+            fi
+            echo "::error title=The boards still get $BOARDS::Upstream has had a newer version for $DAYS days. $TODO From day 63 on, GitHub can refuse $BOARDS."
+            exit 1
+          fi
